@@ -1,0 +1,11 @@
+## Local patched copy – uses stable esp_emote_gfx 3.0.5 APIs
+dependencies:
+  espressif/esp_mmap_assets:
+    public: true
+    version: '*'
+  espressif2022/esp_emote_gfx:
+    public: true
+    version: ^3.0.0
+  idf:
+    version: '>=5.0'
+version: 0.0.1-patched
