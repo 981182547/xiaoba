@@ -32,6 +32,7 @@
 
 #include "driver/temperature_sensor.h"
 #include <driver/rtc_io.h>
+#include "driver/touch_sensor.h"
 #include <freertos/FreeRTOS.h>
 #include <freertos/queue.h>
 #include <freertos/semphr.h>
@@ -349,7 +350,7 @@ float tsens_value;
 static SemaphoreHandle_t i2c_bus_mutex = nullptr;
 static std::atomic<uint32_t> last_touch_tick{0};
 static std::atomic<int64_t> last_user_activity_us{0};
-static constexpr int64_t AUTO_DEEP_SLEEP_TIMEOUT_US = 180000000;
+static constexpr int64_t AUTO_DEEP_SLEEP_TIMEOUT_US = 30000000;   // 测试临时改 30s，稳定后改回 180000000(180s)
 // 触摸即锁、5 秒解锁：每次触摸事件都把 IMU 屏蔽时刻推到 now+5s。
 // 期间 dashboard 的 IMU 读 / 摇晃判断都直接 skip，绝不和触摸抢 I2C。
 static std::atomic<int64_t> touch_imu_block_until_us{0};
@@ -362,6 +363,19 @@ static constexpr uint8_t WOM_THRESHOLD = 500;  // mg, 越小越灵敏，越大�
 static void IRAM_ATTR qmi8658_isr_handler(void* arg)
 {
     g_wom_triggered = true;
+}
+
+// GPIO2(H1) 头部电容触摸：运行时用 ESP32-S3 触摸外设的 ACTIVE 中断触发。
+// 只配置了 T2 一个通道，读 intr status 命中 ACTIVE 即为 H1 被触摸。
+static volatile bool g_head_touch_triggered = false;
+
+static void IRAM_ATTR head_touch_isr_handler(void* arg)
+{
+    // 读中断状态掩码会同时清除硬件中断标志。
+    uint32_t mask = touch_pad_read_intr_status_mask();
+    if (mask & TOUCH_PAD_INTR_MASK_ACTIVE) {
+        g_head_touch_triggered = true;
+    }
 }
 
 gpio_num_t AUDIO_I2S_GPIO_DIN = AUDIO_I2S_GPIO_DIN_1;
@@ -1203,45 +1217,227 @@ private:
         }
     }
 
+    // 运行时（非睡眠）初始化 GPIO2(H1) 头部电容触摸，用 ESP32-S3 触摸外设 ACTIVE 中断触发。
+    // 摸一下 H1 = 切换聊天状态（与点屏幕 / 按 BOOT 一致）。灵敏度用 kTouchRatio 实测微调：
+    //   数值越小越灵敏（越容易误触），越大越迟钝（越难触发）。
+    void InitializeHeadTouch()
+    {
+        static constexpr touch_pad_t kChannel = TOUCH_PAD_NUM2;   // GPIO2 = T2
+        static constexpr float kTouchRatio = 0.10f;               // 阈值 = benchmark * ratio
+
+        esp_err_t ret = touch_pad_init();
+        if (ret != ESP_OK && ret != ESP_ERR_INVALID_STATE) {  // INVALID_STATE = 已初始化，可继续
+            ESP_LOGW(TAG, "InitializeHeadTouch: touch_pad_init failed: %s", esp_err_to_name(ret));
+            return;
+        }
+        touch_pad_config(kChannel);
+        touch_pad_set_fsm_mode(TOUCH_FSM_MODE_TIMER);
+        touch_pad_fsm_start();
+        vTaskDelay(pdMS_TO_TICKS(100));  // 等基线稳定
+
+        uint32_t bench = 0;
+        touch_pad_read_benchmark(kChannel, &bench);
+        uint32_t thresh = static_cast<uint32_t>(bench * kTouchRatio);
+        touch_pad_set_thresh(kChannel, thresh);
+
+        touch_pad_isr_register(head_touch_isr_handler, nullptr, TOUCH_PAD_INTR_MASK_ACTIVE);
+        touch_pad_intr_enable(TOUCH_PAD_INTR_MASK_ACTIVE);
+        ESP_LOGI(TAG, "Head touch (GPIO%d / T2) runtime interrupt enabled: benchmark=%u thresh=%u",
+                 (int)HEAD_TOUCH_GPIO, (unsigned)bench, (unsigned)thresh);
+
+        xTaskCreatePinnedToCore([](void* arg) {
+            EspVocat* self = static_cast<EspVocat*>(arg);
+            constexpr touch_pad_t ch = TOUCH_PAD_NUM2;
+            // 本板硬件 benchmark 卡死在 4194303(0x3FFFFF) 无效值，弃用之，改用软件自适应基线：
+            // 静息 raw≈38k，触摸 raw 升到 120k+（约 3 倍以上），故"raw 超过基线 kTouchFactor 倍"即判触摸。
+            constexpr float kTouchFactor = 2.0f;
+            float baseline = 0.0f;
+            int64_t last_fire_us = 0;
+            int64_t last_dbg_us = 0;
+            bool sw_touching = false;
+            while (true) {
+                int64_t now = esp_timer_get_time();
+                uint32_t raw = 0;
+                touch_pad_read_raw_data(ch, &raw);
+                if (baseline <= 1.0f) baseline = static_cast<float>(raw);  // 首次初始化
+
+                bool sw_active = static_cast<float>(raw) > baseline * kTouchFactor;
+                if (!sw_active) {
+                    // 仅未触摸时缓慢跟踪基线，抵消温漂/器件漂移。
+                    baseline = baseline * 0.98f + static_cast<float>(raw) * 0.02f;
+                }
+
+                // 每 1 秒打印一次读数，方便观察与二次微调。
+                if (now - last_dbg_us > 1000000) {
+                    last_dbg_us = now;
+                    ESP_LOGI(TAG, "HeadTouch dbg: raw=%u baseline=%d thresh=%d %s",
+                             (unsigned)raw, (int)baseline, (int)(baseline * kTouchFactor),
+                             sw_active ? "[TOUCH]" : "");
+                }
+
+                // 触发条件：软件阈值上升沿，或（若某天硬件 benchmark 恢复）ACTIVE 中断。
+                bool sw_edge = sw_active && !sw_touching;
+                sw_touching = sw_active;
+                if (g_head_touch_triggered || sw_edge) {
+                    g_head_touch_triggered = false;
+                    if (now - last_fire_us > 600000) {  // 600ms 去抖，避免一次触摸连触发
+                        last_fire_us = now;
+                        ESP_LOGI(TAG, ">>> Head touch (GPIO2 / H1) 触发! (raw=%u baseline=%d) <<<",
+                                 (unsigned)raw, (int)baseline);
+                        MarkUserActivity();
+                        // 本地媒体模式下不打断，其它情况下切换聊天状态（打断/唤醒对话）。
+                        if (!self->local_media_mode_.load(std::memory_order_relaxed)) {
+                            Application::GetInstance().ToggleChatState();
+                        }
+                    }
+                }
+                vTaskDelay(pdMS_TO_TICKS(30));
+            }
+        }, "head_touch_task", 3072, this, 4, nullptr, 1);  // 钉在 CPU1，避免与 CPU0 的音频/AEC 抢核
+    }
+
+    // 配置 GPIO2(H1) 内置电容触摸作为深度睡眠唤醒源。GPIO2 = ESP32-S3 触摸通道 T2。
+    // 返回 true 表示已成功启用触摸唤醒。
+    // 说明：kHeadTouchWakeupRatio 是触发阈值相对基线(benchmark)的比例，需按实际外壳/触点实测微调——
+    //       数值越小越灵敏（越容易误唤醒），越大越迟钝（越难摸醒）。
+    bool ConfigureHeadTouchWakeup()
+    {
+        static constexpr touch_pad_t kChannel = TOUCH_PAD_NUM2;   // GPIO2 = T2
+        static constexpr float kHeadTouchWakeupRatio = 0.30f;     // 触摸使读数升高，超过 benchmark*ratio 即唤醒
+
+        // 运行时已由 InitializeHeadTouch() 初始化并开了 ACTIVE 中断；进深睡前先关掉，改用 sleep 通道唤醒。
+        touch_pad_intr_disable(TOUCH_PAD_INTR_MASK_ACTIVE);
+
+        esp_err_t ret = touch_pad_init();
+        if (ret != ESP_OK && ret != ESP_ERR_INVALID_STATE) {  // INVALID_STATE = 已初始化，可继续
+            ESP_LOGW(TAG, "touch_pad_init failed: %s", esp_err_to_name(ret));
+            return false;
+        }
+        touch_pad_config(kChannel);
+
+        // ESP32-S3 的 benchmark 依赖 filter 才会更新；不开 filter 会卡在 0x3FFFFF(=4194303)，
+        // 导致唤醒阈值算成天文数字、永远摸不醒。这里显式启用 filter 并强制 reset 一次基线。
+        touch_filter_config_t filter_cfg = {
+            .mode = TOUCH_PAD_FILTER_IIR_16,
+            .debounce_cnt = 1,
+            .noise_thr = 0,
+            .jitter_step = 4,
+            .smh_lvl = TOUCH_PAD_SMOOTH_IIR_2,
+        };
+        touch_pad_filter_set_config(&filter_cfg);
+        touch_pad_filter_enable();
+
+        touch_pad_set_fsm_mode(TOUCH_FSM_MODE_TIMER);
+        touch_pad_fsm_start();
+        vTaskDelay(pdMS_TO_TICKS(200));
+        touch_pad_reset_benchmark(kChannel);             // 强制基线=当前raw，修 benchmark 卡死
+        vTaskDelay(pdMS_TO_TICKS(200));
+
+        // 使能睡眠通道。
+        touch_pad_sleep_channel_enable(kChannel, true);
+        vTaskDelay(pdMS_TO_TICKS(100));
+        // 关键：强制重置【睡眠通道】基线到当前值——这才是修 sleep_bench 卡死在 4194303(0x3FFFFF) 的正解。
+        // （普通的 touch_pad_reset_benchmark 只作用于普通通道，管不到 sleep channel。）
+        touch_pad_sleep_channel_reset_benchmark();
+        vTaskDelay(pdMS_TO_TICKS(200));
+        uint32_t sleep_raw = 0, sleep_bench = 0, norm_bench = 0;
+        touch_pad_sleep_channel_read_data(kChannel, &sleep_raw);
+        touch_pad_sleep_channel_read_benchmark(kChannel, &sleep_bench);
+        touch_pad_read_benchmark(kChannel, &norm_bench);
+        ESP_LOGI(TAG, "Head touch sleep diag: sleep_raw=%u sleep_bench=%u norm_bench=%u",
+                 (unsigned)sleep_raw, (unsigned)sleep_bench, (unsigned)norm_bench);
+
+        // 安全网：sleep_bench 是硬件深睡时实际用来比较的基线，它若无效(0 或卡死的天文值)，
+        // 无论 thresh 设成多少，深睡都不可能正确触发 → 放弃 GPIO2 touch 唤醒，绝不拖累深睡；
+        // 屏幕触摸(EXT1) 仍可唤醒。等 benchmark 能被 filter/reset 救活后，这里自然就启用了。
+        if (sleep_bench == 0 || sleep_bench > 1000000) {
+            ESP_LOGW(TAG, "Head touch sleep benchmark invalid (%u), skip GPIO2 touchpad wakeup; screen-touch(EXT1) still works",
+                     (unsigned)sleep_bench);
+            return false;
+        }
+        uint32_t thresh = static_cast<uint32_t>(sleep_bench * kHeadTouchWakeupRatio);
+        touch_pad_sleep_set_threshold(kChannel, thresh);   // RTC_PERIPH 断电模式用的阈值
+        // 关键：下面 pd_config 让 RTC_PERIPH 深睡保持 ON（不断电），此模式下 touch FSM 正常扫描，
+        // 唤醒判断用的是【普通通道阈值】，必须也设上，否则摸铜箔唤不醒（正是之前的现象）。
+        touch_pad_set_thresh(kChannel, thresh);
+
+        ret = esp_sleep_enable_touchpad_wakeup();
+        if (ret != ESP_OK) {
+            ESP_LOGW(TAG, "esp_sleep_enable_touchpad_wakeup failed: %s", esp_err_to_name(ret));
+            return false;
+        }
+        // 触摸唤醒需要 RTC 外设电源域在深睡期间保持开启。
+        esp_sleep_pd_config(ESP_PD_DOMAIN_RTC_PERIPH, ESP_PD_OPTION_ON);
+        ESP_LOGI(TAG, "Head touch (GPIO%d / T2) wakeup enabled: benchmark=%u thresh=%u",
+                 (int)HEAD_TOUCH_GPIO, (unsigned)sleep_bench, (unsigned)thresh);
+        return true;
+    }
+
     void EnterChipDeepSleep()
     {
-        ESP_LOGI(TAG, "Entering chip deep sleep, wakeup by BOOT GPIO%d", BOOT_BUTTON_GPIO);
+        ESP_LOGI(TAG, "Entering chip deep sleep, wakeup by BOOT(GPIO%d) + screen-touch(GPIO%d) + head-touch(GPIO%d)",
+                 BOOT_BUTTON_GPIO, (int)TP_INT_PIN, (int)HEAD_TOUCH_GPIO);
         StopLocalAudioPlayback();
+        ESP_LOGI(TAG, "[sleep] step1: audio playback stopped");
         if (backlight_ != nullptr) {
             backlight_->SetBrightness(0);
         }
-        if (lcd_panel_ != nullptr) {
-            esp_lcd_panel_disp_on_off(lcd_panel_, false);
-        }
-        if (lcd_panel_io_ != nullptr) {
-            esp_lcd_panel_io_tx_param(lcd_panel_io_, 0x28, nullptr, 0);
-            vTaskDelay(pdMS_TO_TICKS(20));
-            esp_lcd_panel_io_tx_param(lcd_panel_io_, 0x10, nullptr, 0);
-            vTaskDelay(pdMS_TO_TICKS(120));
-        }
+        ESP_LOGI(TAG, "[sleep] step2: backlight off");
+        // 不要在这里发 LCD 软件关屏命令（esp_lcd_panel_disp_on_off / panel_io_tx_param 0x28/0x10）——
+        // 它走 QSPI panel_io，会和一直在 30fps 刷屏的 emote 渲染任务抢同一个 panel_io 而【死锁】，
+        // 导致 EnterChipDeepSleep 卡死、永远走不到 esp_deep_sleep_start()。这正是深睡睡不下去的真因。
+        // 反正下面 POWER_CTRL 拉高会直接切断 LCD 主电源 DSP_VCC（硬断电），软件关屏命令纯属多余。
+        (void)lcd_panel_;
+        (void)lcd_panel_io_;
+        ESP_LOGI(TAG, "[sleep] step3-4: lcd sw-off skipped (DSP_VCC rail will be cut)");
         auto* codec = GetAudioCodec();
         if (codec != nullptr) {
-            codec->EnableOutput(false);
-            codec->EnableInput(false);
+            codec->EnableOutput(false);   // 关 PA/ES8311 输出，防 pop，无任务争用可成功
+            ESP_LOGI(TAG, "[sleep] step5a: codec output off");
+            // 不关 codec 输入(ES7210)：EnableInput(false) 走 I2C，会与一直跑 AEC、持续读麦克风的
+            // audio_input 任务抢 codec/I2C 而【死锁】——这是深睡卡死的第二个点。
+            // 反正马上深睡断电，麦克风状态无所谓，直接跳过。
+            // codec->EnableInput(false);
         }
+        ESP_LOGI(TAG, "[sleep] step5: codec input off skipped");
         // 背光引脚：DISPLAY_BACKLIGHT_OUTPUT_INVERT=true，三极管低有效；
         // 拉高 = 背光关断，与 SetBrightness(0) 之后 LEDC 的输出方向一致。
         // 显式切成普通输出并拉高，保证 LEDC 停止后电平确定。
         gpio_reset_pin((gpio_num_t)DISPLAY_BACKLIGHT_PIN);
         gpio_set_direction((gpio_num_t)DISPLAY_BACKLIGHT_PIN, GPIO_MODE_OUTPUT);
         gpio_set_level((gpio_num_t)DISPLAY_BACKLIGHT_PIN, 1);
-        // 锁住背光引脚（GPIO44）深睡期间的电平
-        // 唤醒时芯片会重新采样，hold 住会导致无法正常唤醒，故不对其 hold。
+
+        // 关屏幕主电源 DSP_VCC：POWER_CTRL(GPIO46) 拉高 → Q1(AO3401A P-MOS) 截止 → LCD 面板断电省电。
+        // 触摸 IC 的 TP_VCC 直连 MCU_3V3（不受此电源控制），断电后触摸屏仍可产生 TP_INT 唤醒。
+        gpio_set_direction((gpio_num_t)POWER_CTRL, GPIO_MODE_OUTPUT);
+        gpio_set_level((gpio_num_t)POWER_CTRL, 1);
+        ESP_LOGI(TAG, "POWER_CTRL GPIO%d driven HIGH (LCD rail OFF for deep sleep)", POWER_CTRL);
+
+        // 锁住背光(GPIO44) + 电源控制(GPIO46) 引脚深睡期间的电平。
         gpio_hold_en((gpio_num_t)DISPLAY_BACKLIGHT_PIN);
+        gpio_hold_en((gpio_num_t)POWER_CTRL);
         gpio_deep_sleep_hold_en();
-        // 配置 EXT1 多 GPIO 唤醒源：BOOT(GPIO0)、陀螺仪中断(GPIO39)、触摸中断(GPIO4)
-        // 任意一个 GPIO 拉高都能唤醒
-        uint64_t wakeup_mask = (1ULL << BOOT_BUTTON_GPIO) | 
-                               (1ULL << IMU_INT_PIN) | 
+
+        // ---- 深睡唤醒源配置 ----
+        // 旧配置有三处问题，任一处都会让 esp_deep_sleep_start() 被 sleep-reject、芯片根本睡不下去：
+        //   1) GPIO2 触摸唤醒：本板 sleep-channel benchmark 卡死在 4194303，阈值为废值 → 唤醒源恒激活；
+        //   2) EXT1 含 IMU_INT(GPIO39)：ESP32-S3 的 EXT1 只支持 RTC GPIO(0~21)，GPIO39 非法；
+        //   3) EXT1 用 ANY_HIGH，但 BOOT/TP_INT 都是低有效、且 BOOT 被上拉为高 → 进深睡瞬间即满足高电平 → 立即 reject。
+        // 修正：暂不挂 GPIO2 触摸唤醒；EXT1 仅用 RTC 合法的 BOOT(GPIO0)+TP_INT(GPIO4)，改 ANY_LOW（按下/触摸拉低才唤醒）。
+
+        // ===== 唤醒源：GPIO2 铜箔走 touch；BOOT + 屏幕触摸(TP_INT) 走 EXT1 =====
+        // GPIO2(H1) 铜箔触摸唤醒：内部带安全网——sleep benchmark 若仍无效会自动放弃、不拖累深睡。
+        ConfigureHeadTouchWakeup();
+
+        // EXT1: BOOT(GPIO0) + 屏幕触摸 TP_INT(GPIO4)，均低有效(ANY_LOW)，保持上拉、空闲为高。
+        // 屏幕主电源 DSP_VCC 虽被关，但 TP_VCC 直连 MCU_3V3，触摸 IC 深睡仍供电，TP_INT 可用。
+        uint64_t wakeup_mask = (1ULL << BOOT_BUTTON_GPIO) |
                                (1ULL << TP_INT_PIN);
-        ESP_ERROR_CHECK(esp_sleep_enable_ext1_wakeup(wakeup_mask, ESP_EXT1_WAKEUP_ANY_HIGH));
-        ESP_ERROR_CHECK(rtc_gpio_pulldown_dis(BOOT_BUTTON_GPIO));
         ESP_ERROR_CHECK(rtc_gpio_pullup_en(BOOT_BUTTON_GPIO));
+        ESP_ERROR_CHECK(rtc_gpio_pulldown_dis(BOOT_BUTTON_GPIO));
+        ESP_ERROR_CHECK(rtc_gpio_pullup_en(TP_INT_PIN));
+        ESP_ERROR_CHECK(rtc_gpio_pulldown_dis(TP_INT_PIN));
+        ESP_ERROR_CHECK(esp_sleep_enable_ext1_wakeup(wakeup_mask, ESP_EXT1_WAKEUP_ANY_LOW));
         vTaskDelay(pdMS_TO_TICKS(100));
         esp_deep_sleep_start();
     }
@@ -2188,6 +2384,9 @@ public:
         // 唤醒后必须先释放，否则 InitializePowerRails 写 POWER_CTRL 会被锁住无效。
         gpio_deep_sleep_hold_dis();
         gpio_hold_dis((gpio_num_t)DISPLAY_BACKLIGHT_PIN);
+        // 释放深睡对 POWER_CTRL(GPIO46) 的锁；睡前把它拉高关了 LCD 电源，
+        // 不先 hold_dis，下面 InitializePowerRails 拉低使能会被锁住而无效，屏幕点不亮。
+        gpio_hold_dis((gpio_num_t)POWER_CTRL);
         // 先打开 LCD / BL 升压电源（低有效），不打开后面 BL 诊断和 LCD 初始化都没用。
         InitializePowerRails();
 
@@ -2212,6 +2411,8 @@ public:
         // Dashboard task pushes Battery + IMU data to display when idle.
         // Must run after display is initialized so SetChatMessage targets a real UI.
         InitializeDashboard();
+        // GPIO2(H1) 头部触摸：运行时中断触发（摸头 = 切换聊天状态）。放最后，确保 display/app 已就绪。
+        InitializeHeadTouch();
 #ifdef CONFIG_ESP_VIDEO_ENABLE_USB_UVC_VIDEO_DEVICE
         InitializeCamera();
 #endif // CONFIG_ESP_VIDEO_ENABLE_USB_UVC_VIDEO_DEVICE
