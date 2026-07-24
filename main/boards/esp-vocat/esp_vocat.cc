@@ -724,6 +724,24 @@ public:
         }
     }
 
+    // 深睡前把 IMU 降到最低功耗：CTRL7=0x00 关闭加速度计 + 陀螺仪。
+    // 深睡期间 IMU 无用武之地——IMU_INT 在 GPIO39，不是 RTC GPIO，做不了 EXT1 唤醒源。
+    bool PowerDown()
+    {
+        if (!LockI2cBus(pdMS_TO_TICKS(100))) {
+            ESP_LOGW(TAG, "QMI8658 power down skipped: i2c busy");
+            return false;
+        }
+        esp_err_t ret = WriteSafe(0x08, 0x00);   // CTRL7: accel + gyro 全部关闭
+        UnlockI2cBus();
+        if (ret != ESP_OK) {
+            ESP_LOGW(TAG, "QMI8658 power down failed: %s", esp_err_to_name(ret));
+            return false;
+        }
+        ESP_LOGI(TAG, "QMI8658 powered down (CTRL7=0x00)");
+        return true;
+    }
+
     bool  IsValid() const { return valid_.load(std::memory_order_acquire); }
     float Ax()      const { return ax_g_.load(std::memory_order_relaxed); }
     float Ay()      const { return ay_g_.load(std::memory_order_relaxed); }
@@ -1250,7 +1268,8 @@ private:
             constexpr touch_pad_t ch = TOUCH_PAD_NUM2;
             // 本板硬件 benchmark 卡死在 4194303(0x3FFFFF) 无效值，弃用之，改用软件自适应基线：
             // 静息 raw≈38k，触摸 raw 升到 120k+（约 3 倍以上），故"raw 超过基线 kTouchFactor 倍"即判触摸。
-            constexpr float kTouchFactor = 2.0f;
+            // constexpr float kTouchFactor = 2.0f;
+            constexpr float kTouchFactor = 1.1f;
             float baseline = 0.0f;
             int64_t last_fire_us = 0;
             int64_t last_dbg_us = 0;
@@ -1267,12 +1286,35 @@ private:
                     baseline = baseline * 0.98f + static_cast<float>(raw) * 0.02f;
                 }
 
-                // 每 1 秒打印一次读数，方便观察与二次微调。
+                // // 每 1 秒打印一次读数，方便观察与二次微调。
+                // if (now - last_dbg_us > 1000000) {
+                //     last_dbg_us = now;
+                //     ESP_LOGI(TAG, "HeadTouch dbg: raw=%u baseline=%d thresh=%d %s",
+                //              (unsigned)raw, (int)baseline, (int)(baseline * kTouchFactor),
+                //              sw_active ? "[TOUCH]" : "");
+                // }
                 if (now - last_dbg_us > 1000000) {
                     last_dbg_us = now;
-                    ESP_LOGI(TAG, "HeadTouch dbg: raw=%u baseline=%d thresh=%d %s",
-                             (unsigned)raw, (int)baseline, (int)(baseline * kTouchFactor),
-                             sw_active ? "[TOUCH]" : "");
+
+                    char buf[128];
+                    snprintf(buf, sizeof(buf),
+                            "Raw:%u\n"
+                            "Base:%d\n"
+                            "Thr:%d\n"
+                            "SW:%d",
+                            (unsigned)raw,
+                            (int)baseline,
+                            (int)(baseline * kTouchFactor),
+                            (int)sw_active);
+
+                    self->display_->SetChatMessage("system", buf);
+
+                    ESP_LOGI(TAG,
+                            "Raw=%u Base=%d Thr=%d SW=%d",
+                            (unsigned)raw,
+                            (int)baseline,
+                            (int)(baseline * kTouchFactor),
+                            (int)sw_active);
                 }
 
                 // 触发条件：软件阈值上升沿，或（若某天硬件 benchmark 恢复）ACTIVE 中断。
@@ -1379,6 +1421,12 @@ private:
                  BOOT_BUTTON_GPIO, (int)TP_INT_PIN, (int)HEAD_TOUCH_GPIO);
         StopLocalAudioPlayback();
         ESP_LOGI(TAG, "[sleep] step1: audio playback stopped");
+        // 必须先停音频服务，再关 codec。否则 audio_input 任务仍在跑 AEC 并持续读麦克风：
+        //  1) AudioService::ReadAudioData() 一旦发现 input 被关，会自动 EnableInput(true) 重新打开，关也白关；
+        //  2) 它与关 codec 的 I2C 操作互抢会死锁（之前深睡卡死在 EnableInput(false) 的原因）。
+        Application::GetInstance().GetAudioService().Stop();
+        vTaskDelay(pdMS_TO_TICKS(200));   // 等 audio_input / AFE 任务退出当前处理
+        ESP_LOGI(TAG, "[sleep] step1b: audio service stopped");
         if (backlight_ != nullptr) {
             backlight_->SetBrightness(0);
         }
@@ -1392,14 +1440,38 @@ private:
         ESP_LOGI(TAG, "[sleep] step3-4: lcd sw-off skipped (DSP_VCC rail will be cut)");
         auto* codec = GetAudioCodec();
         if (codec != nullptr) {
-            codec->EnableOutput(false);   // 关 PA/ES8311 输出，防 pop，无任务争用可成功
+            codec->EnableOutput(false);   // 关 PA/ES8311 输出
             ESP_LOGI(TAG, "[sleep] step5a: codec output off");
-            // 不关 codec 输入(ES7210)：EnableInput(false) 走 I2C，会与一直跑 AEC、持续读麦克风的
-            // audio_input 任务抢 codec/I2C 而【死锁】——这是深睡卡死的第二个点。
-            // 反正马上深睡断电，麦克风状态无所谓，直接跳过。
-            // codec->EnableInput(false);
+            // 关 ES7210 麦克风——省电大头。前面已 Stop() 音频服务，不会再被自动重新打开，也不会死锁。
+            codec->EnableInput(false);
         }
-        ESP_LOGI(TAG, "[sleep] step5: codec input off skipped");
+        ESP_LOGI(TAG, "[sleep] step5: codec input (ES7210) off");
+
+        // 关 IMU：深睡时它既不能唤醒也不采数据，纯耗电（1~3mA）。
+        // 这里安全的原因：EnterChipDeepSleep 就是在 Dashboard 任务里调用的，
+        // 而 IMU 读取也在同一个任务，不存在别的任务和它抢 I2C。
+#if ESP_VOCAT_ENABLE_IMU
+        if (qmi8658_ != nullptr) {
+            qmi8658_->PowerDown();
+        }
+#endif
+        ESP_LOGI(TAG, "[sleep] step6: IMU powered down");
+
+        // 关功放：PA 高有效(AUDIO_CODEC_PA_ACTIVE_LEVEL=1)，拉低关断。
+        // codec->EnableOutput(false) 不一定管到这个脚；且深睡若让它浮空可能半导通，白耗几 mA。
+        gpio_reset_pin(AUDIO_CODEC_PA_PIN);
+        gpio_set_direction(AUDIO_CODEC_PA_PIN, GPIO_MODE_OUTPUT);
+        gpio_set_level(AUDIO_CODEC_PA_PIN, 0);
+        gpio_hold_en(AUDIO_CODEC_PA_PIN);
+
+        // RGB LED(WS2812) 数据脚拉低，避免悬空被噪声误触发点亮。
+        // 注意：WS2812 即使显示全黑，芯片自身静态电流仍有约 1mA，那部分只能靠硬件断电省。
+        gpio_reset_pin((gpio_num_t)BUILTIN_LED_GPIO);
+        gpio_set_direction((gpio_num_t)BUILTIN_LED_GPIO, GPIO_MODE_OUTPUT);
+        gpio_set_level((gpio_num_t)BUILTIN_LED_GPIO, 0);
+        gpio_hold_en((gpio_num_t)BUILTIN_LED_GPIO);
+        ESP_LOGI(TAG, "[sleep] step7: PA(GPIO%d) + RGB(GPIO%d) off & held",
+                 (int)AUDIO_CODEC_PA_PIN, (int)BUILTIN_LED_GPIO);
         // 背光引脚：DISPLAY_BACKLIGHT_OUTPUT_INVERT=true，三极管低有效；
         // 拉高 = 背光关断，与 SetBrightness(0) 之后 LEDC 的输出方向一致。
         // 显式切成普通输出并拉高，保证 LEDC 停止后电平确定。
@@ -2387,6 +2459,9 @@ public:
         // 释放深睡对 POWER_CTRL(GPIO46) 的锁；睡前把它拉高关了 LCD 电源，
         // 不先 hold_dis，下面 InitializePowerRails 拉低使能会被锁住而无效，屏幕点不亮。
         gpio_hold_dis((gpio_num_t)POWER_CTRL);
+        // 同样释放深睡时对功放和 RGB 数据脚的锁，否则唤醒后喇叭不出声、RGB 点不亮。
+        gpio_hold_dis(AUDIO_CODEC_PA_PIN);
+        gpio_hold_dis((gpio_num_t)BUILTIN_LED_GPIO);
         // 先打开 LCD / BL 升压电源（低有效），不打开后面 BL 诊断和 LCD 初始化都没用。
         InitializePowerRails();
 
